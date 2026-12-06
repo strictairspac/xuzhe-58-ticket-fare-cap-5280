@@ -3,10 +3,11 @@ import { controls } from '../domain/controls'
 import { readState, writeState } from './storage'
 import { evaluate } from '../domain/analysis'
 import { validateFields } from './validation'
+import { bestAssignment, claimTotal, fareFunds, fundLabel, quotaError, remainingFunds, seedClaim, taReceipts } from '../domain/reimburse'
 import type { Item, Parameters, Role, Snapshot, State } from './types'
 
 export function createWorkspace() {
-  let current: State = readState() ?? { items: structuredClone(seedRecords), runs: [], handoffs: [], role: 'operator' }
+  let current: State = readState() ?? { items: structuredClone(seedRecords), runs: [], handoffs: [], claims: [seedClaim()], role: 'operator' }
   const observers = new Set<() => void>()
 
   function commit(next: State) {
@@ -16,6 +17,14 @@ export function createWorkspace() {
       for (const refresh of observers) refresh()
     }
     return error
+  }
+
+  function claimById(claimId: string) {
+    return current.claims.find(claim => claim.id === claimId)
+  }
+
+  function updateClaim(claimId: string, change: (claim: State['claims'][number]) => State['claims'][number]) {
+    return commit({ ...current, claims: current.claims.map(claim => claim.id === claimId ? change(claim) : claim) })
   }
 
   return {
@@ -65,6 +74,50 @@ export function createWorkspace() {
       if (current.handoffs.some(handoff => handoff.runId === runId)) return '这份记录已签发。'
       const handoffs = [{ runId, at: new Date().toISOString(), note: note.trim() }, ...current.handoffs]
       return commit({ ...current, handoffs })
+    },
+    assign(claimId: string, receiptId: string, fundId: string) {
+      if (current.role === 'reader') return '访客仅可查看已有结论。'
+      const claim = claimById(claimId)
+      if (!claim) return '这份报销单已经不存在。'
+      if (claim.stampedAt) return '已盖章，小票归属不能再改。'
+      const receipt = claim.receipts.find(row => row.id === receiptId)
+      if (!receipt) return '这张小票已经不存在。'
+      if (fundId && !receipt.funds.includes(fundId)) return `${receipt.label}只能报${receipt.funds.map(id => fundLabel(fareFunds, id)).join('或')}。`
+      return updateClaim(claimId, row => ({ ...row, assignment: { ...row.assignment, [receiptId]: fundId } }))
+    },
+    suggest(claimId: string) {
+      if (current.role === 'reader') return '访客仅可查看已有结论。'
+      const claim = claimById(claimId)
+      if (!claim) return '这份报销单已经不存在。'
+      if (claim.stampedAt) return '已盖章，小票归属不能再改。'
+      const assignment = bestAssignment(claim.receipts, remainingFunds(fareFunds, current.claims))
+      return updateClaim(claimId, row => ({ ...row, assignment }))
+    },
+    addClaim() {
+      if (current.role === 'reader') return '访客仅可查看已有结论。'
+      const owner = '讲师 ' + String.fromCharCode(65 + current.claims.length)
+      const receipts = taReceipts('c' + crypto.randomUUID().slice(0, 8))
+      const claim = { id: crypto.randomUUID(), owner, at: new Date().toISOString(), receipts, assignment: Object.fromEntries(receipts.map(receipt => [receipt.id, ''])) }
+      return commit({ ...current, claims: [...current.claims, claim] })
+    },
+    stampClaim(claimId: string) {
+      if (current.role !== 'reviewer') return '请切换到复核员后盖章。'
+      const claim = claimById(claimId)
+      if (!claim) return '这份报销单已经不存在。'
+      if (claim.stampedAt) return '这份报销单已盖章，归属不能改。'
+      if (!claimTotal(claim.receipts, claim.assignment)) return '请至少把一张小票填进经费再盖章。'
+      const error = quotaError(claim.receipts, claim.assignment, fareFunds, remainingFunds(fareFunds, current.claims))
+      if (error) return error
+      return updateClaim(claimId, row => ({ ...row, stampedAt: new Date().toISOString() }))
+    },
+    payClaim(claimId: string) {
+      if (current.role !== 'reviewer') return '请切换到复核员后领款。'
+      const claim = claimById(claimId)
+      if (!claim) return '这份报销单已经不存在。'
+      if (!claim.stampedAt) return '请先盖章收票，再领款。'
+      if (claim.paidAt) return ''
+      const paidCents = claimTotal(claim.receipts, claim.assignment)
+      return updateClaim(claimId, row => ({ ...row, paidAt: new Date().toISOString(), paidCents }))
     },
   }
 }
